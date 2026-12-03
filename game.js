@@ -29,7 +29,13 @@
     { id: 'inv', name: '인벤토리 확장', desc: '보관 칸 +2', costs: [8, 16, 28, 40] },
     { id: 'count', name: '주사위 추가', desc: '한 번에 굴리는 주사위 +1개', costs: [30, 60] },
     { id: 'tip', name: '친절 서비스', desc: '음식 하나당 팁 +1코인', costs: [20, 40, 70] },
+    { id: 'tea', name: '따뜻한 녹차 서비스', desc: '새로 온 손님이 8초 더 기다려 줘요', costs: [15, 30, 50] },
+    { id: 'luck', name: '행운 주사위', desc: '비싼 음식(1면짜리)이 더 잘 나와요', costs: [25, 50, 80] },
+    { id: 'recycle', name: '재활용', desc: '음식을 버릴 때 +1코인 더', costs: [15, 35] },
+    { id: 'discount', name: '단골 할인', desc: '상점 가격 -1코인', costs: [20, 40] },
+    { id: 'auto', name: '스마트 컨베이어', desc: '목적지 없는 내 접시가 주문한 손님에게 알아서 가요', costs: [40] },
   ];
+  const SEAT_BLOCKS = [[0, 1, 2, 3, 4], [5, 6, 7], [8, 9, 10, 11, 12], [13, 14, 15]];
   // 손님 자리: 위/아래 줄 각각 5석 + 3석 (방석)
   const SEAT_X = [0.07, 0.19, 0.31, 0.43, 0.55, 0.68, 0.78, 0.88];
   const SEATS = [...SEAT_X.map((x) => ({ row: 'top', x })), ...SEAT_X.map((x) => ({ row: 'bottom', x }))];
@@ -43,8 +49,8 @@
   const AI_LEVELS = {
     easy: { name: '쉬움', think: 3.2, mistake: 0.08, buy: false, upgrade: 0.1 },
     normal: { name: '보통', think: 2.2, mistake: 0.03, buy: false, upgrade: 0.3 },
-    hard: { name: '어려움', think: 1.5, mistake: 0.01, buy: true, upgrade: 0.6 },
-    expert: { name: '전문가', think: 1.05, mistake: 0, buy: true, upgrade: 0.9 },
+    hard: { name: '어려움', think: 1.8, mistake: 0.01, buy: true, upgrade: 0.6 },
+    expert: { name: '전문가', think: 1.3, mistake: 0, buy: true, upgrade: 0.9 },
   };
   const VERSUS_TIME = 150;
   const DAY_TIME = 120;
@@ -55,6 +61,10 @@
   const diceCd = (p) => 3.5 - 0.5 * p.upg.dice;
   const invCap = (p) => 8 + 2 * p.upg.inv;
   const diceCount = (p) => 4 + p.upg.count;
+  const tossValue = (p) => 1 + p.upg.recycle;
+  const priceOf = (p, id) => Math.max(1, ITEMS[id].price - p.upg.discount);
+  const teaBonus = () => 8 * Math.max(0, ...game.players.map((p) => p.upg.tea || 0));
+  const sfx = (name, p) => { if (!p || !p.isAI) window.AUDIO && AUDIO.sfx(name); };
 
   // ───────────────────────── 유틸 ─────────────────────────
   const rand = (a, b) => a + Math.random() * (b - a);
@@ -91,7 +101,7 @@
   function makePlayer(id, name, team, color, isAI = false) {
     return {
       id, name, team, color, isAI, coins: 10, inv: [], results: [], diceType: 'sushi', cd: 0, rolling: 0,
-      upg: { belt: 0, dice: 0, inv: 0, count: 0, tip: 0 }, earned: 0, served: 0, aiT: rand(0.5, 1.5),
+      upg: Object.fromEntries(UPGRADES.map((u) => [u.id, 0])), earned: 0, served: 0, aiT: rand(0.5, 1.5),
     };
   }
 
@@ -99,7 +109,7 @@
     const g = {
       v: 1, mode, day: 1, timeLeft: 0, duration: 0, goal: 0, dayScore: 0, totalScore: 0, hearts: 5,
       teamScore: { A: 0, B: 0 }, players: [], active: 0, customers: [], plates: [], spawnT: 1, nid: 1,
-      stats: { served: 0, lost: 0, wrong: 0 }, ai: null, tut: null, over: false, goalReached: false,
+      stats: { served: 0, lost: 0, wrong: 0 }, groups: {}, ai: null, tut: null, over: false, goalReached: false,
     };
     if (mode === 'play') {
       for (let i = 0; i < opts.n; i++) g.players.push(makePlayer(i, opts.n > 1 ? `P${i + 1}` : '나', 'A', TEAM_COLORS.A[i]));
@@ -119,12 +129,12 @@
 
   function setupRound() {
     const g = game;
-    g.customers = []; g.plates = []; g.dayScore = 0; g.goalReached = false; g.spawnT = 1.2;
+    g.customers = []; g.plates = []; g.groups = {}; g.dayScore = 0; g.goalReached = false; g.spawnT = 1.2;
     for (const p of g.players) { p.results = []; p.cd = 0; p.rolling = 0; }
     if (g.mode === 'play') {
       const n = g.players.length;
       g.duration = g.timeLeft = DAY_TIME;
-      g.goal = Math.round((35 + 28 * (g.day - 1)) * (1 + 0.7 * (n - 1)) / 5) * 5;
+      g.goal = Math.round((20 + 18 * (g.day - 1)) * (1 + 0.5 * (n - 1)) / 5) * 5;
     } else if (g.mode === 'versus') {
       g.duration = g.timeLeft = VERSUS_TIME;
     }
@@ -144,16 +154,44 @@
     if (game.mode !== 'play') return CAT_ORDER;
     return CAT_ORDER.slice(0, Math.min(4, game.day));
   }
-  function genOrder() {
+  function genOrder(limit = 3) {
     const cats = allowedCats();
-    const maxLen = game.mode === 'play' ? Math.min(3, 1 + Math.ceil(game.day / 2)) : 3;
+    const maxLen = Math.min(limit, game.mode === 'play' ? Math.min(3, Math.ceil(game.day / 2)) : 3);
     const len = 1 + Math.floor(Math.random() * maxLen);
     const order = [];
     for (let i = 0; i < len; i++) order.push(pick(CATS[pick(cats)].faces));
     return order;
   }
 
-  function spawnCustomer(order, seat) {
+  // 손님 1명 또는 2~3명 일행이 한꺼번에 들어온다
+  function spawnArrival() {
+    const g = game;
+    const room = customerCap() - g.customers.filter((c) => c.mood === 'wait' || c.mood === 'eat').length;
+    if (room <= 0) return;
+    const r = Math.random();
+    const p3 = g.mode === 'play' ? (g.day >= 2 ? 0.15 : 0) : 0.18;
+    const p2 = g.mode === 'play' ? 0.3 : 0.3;
+    let size = r < p3 ? 3 : r < p3 + p2 ? 2 : 1;
+    size = Math.min(size, room);
+    if (size > 1) {
+      const runs = [];
+      for (const b of SEAT_BLOCKS) for (let k = 0; k + size <= b.length; k++) {
+        const run = b.slice(k, k + size);
+        if (run.every((s) => !seatCustomer(s))) runs.push(run);
+      }
+      if (runs.length) {
+        const gid = g.nid++;
+        g.groups[gid] = { size, paid: 0, failed: false };
+        const shirt = pick(SHIRTS);
+        for (const s of pick(runs)) spawnCustomer(genOrder(2), s, { group: gid, gsize: size, shirt });
+        sfx('arrive');
+        return;
+      }
+    }
+    if (spawnCustomer()) sfx('arrive');
+  }
+
+  function spawnCustomer(order, seat, extra = {}) {
     const g = game;
     if (seat == null) {
       const free = SEATS.map((_, i) => i).filter((i) => !seatCustomer(i));
@@ -163,8 +201,9 @@
     order = order || genOrder();
     const c = {
       id: g.nid++, seat, order, delivered: order.map(() => false), by: order.map(() => null), lastBy: null,
-      patience: PATIENCE, max: PATIENCE, mood: 'wait', moodT: 0, worried: false, fresh: true,
-      shirt: pick(SHIRTS), hair: Math.floor(Math.random() * 5), hairColor: pick(HAIRS),
+      patience: PATIENCE + teaBonus(), max: PATIENCE + teaBonus(), mood: 'wait', moodT: 0, worried: false, fresh: true,
+      group: extra.group || null, gsize: extra.gsize || 1,
+      shirt: extra.shirt || pick(SHIRTS), hair: Math.floor(Math.random() * 5), hairColor: pick(HAIRS),
     };
     g.customers.push(c);
     markSeat(c);
@@ -173,12 +212,13 @@
 
   function removeCustomer(c) {
     game.customers = game.customers.filter((x) => x !== c);
-    for (const pl of game.plates) if (pl.target === c.id) pl.target = null;
+    for (const pl of game.plates) if (pl.target === c.id) retarget(pl, c.id);
     markSeat(c);
   }
 
   // 아직 주문이 남아 있고, 이미 날아가는 접시로도 채워지지 않은 음식 목록
   function openNeeds(c) {
+    if (c.mood !== 'wait') return [];
     const rem = [];
     c.order.forEach((it, i) => { if (!c.delivered[i]) rem.push(it); });
     for (const pl of game.plates) {
@@ -187,14 +227,32 @@
     return rem;
   }
 
+  const groupMates = (c) => (c.group ? game.customers.filter((m) => m !== c && m.group === c.group) : []);
+  const stillWants = (c, item) => c.mood === 'wait' && c.order.some((it, i) => it === item && !c.delivered[i]);
+
+  // 같은 음식을 기다리는 다른 손님에게 접시를 보낸다 (가장 가까운 손님)
+  function retarget(pl, excludeId) {
+    const prev = pl.target != null ? customerById(pl.target) : null;
+    pl.target = null;
+    let best = null, bestD = 2;
+    for (const c of game.customers) {
+      if (c.id === excludeId || !openNeeds(c).includes(pl.item)) continue;
+      const d = (((SEATS[c.seat].x - pl.x) % 1) + 1) % 1;
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    if (best) pl.target = best.id;
+    markSeat(prev); markSeat(best);
+    return best;
+  }
+
   // ───────────────────────── 플레이어 행동 ─────────────────────────
   function roll(p) {
     if (p.rolling > 0) return false;
     if (p.cd > 0) { if (!p.isAI) toast('주사위 충전 중이야!'); return false; }
     // 정리 안 한 결과는 자동으로 버림
     let auto = 0;
-    for (const r of p.results) if (r.state === 'pending') { r.state = 'tossed'; p.coins += 1; auto++; }
-    if (auto && !p.isAI) toast(`정리 안 한 음식 ${auto}개는 버렸어 (+${auto}코인)`);
+    for (const r of p.results) if (r.state === 'pending') { r.state = 'tossed'; p.coins += tossValue(p); auto++; }
+    if (auto && !p.isAI) toast(`정리 안 한 음식 ${auto}개는 버렸어 (+${auto * tossValue(p)}코인)`);
     const faces = CATS[p.diceType].faces;
     const n = diceCount(p);
     const res = [];
@@ -203,8 +261,9 @@
       const c = game.customers.find((x) => x.mood === 'wait');
       if (c) for (const it of openNeeds(c)) if (ITEMS[it].cat === p.diceType && !p.inv.includes(it) && res.length < n) res.push(it);
     }
-    while (res.length < n) res.push(pick(faces));
+    while (res.length < n) res.push(Math.random() < 0.12 * p.upg.luck ? pick(faces.slice(4)) : pick(faces));
     p.results = res.map((item) => ({ item, state: 'pending' }));
+    sfx('roll', p);
     p.rolling = 0.75;
     p.cd = diceCd(p);
     markDice(p); markPanel(p);
@@ -215,21 +274,24 @@
     if (!r || r.state !== 'pending' || p.rolling > 0) return false;
     if (p.inv.length >= invCap(p)) { if (!p.isAI) toast('인벤토리가 꽉 찼어!'); return false; }
     p.inv.push(r.item); r.state = 'kept';
+    sfx('keep', p);
     markDice(p); markPanel(p);
     return true;
   }
   function toss(p, i) {
     const r = p.results[i];
     if (!r || r.state !== 'pending' || p.rolling > 0) return false;
-    r.state = 'tossed'; p.coins += 1;
+    r.state = 'tossed'; p.coins += tossValue(p);
+    sfx('toss', p);
     markDice(p); markPanel(p);
     return true;
   }
   function buy(p, id) {
-    const it = ITEMS[id];
-    if (p.coins < it.price) { if (!p.isAI) toast('코인이 부족해!'); return false; }
+    const price = priceOf(p, id);
+    if (p.coins < price) { if (!p.isAI) toast('코인이 부족해!'); return false; }
     if (p.inv.length >= invCap(p)) { if (!p.isAI) toast('인벤토리가 꽉 찼어!'); return false; }
-    p.coins -= it.price; p.inv.push(id);
+    p.coins -= price; p.inv.push(id);
+    sfx('coin', p);
     markPanel(p);
     return true;
   }
@@ -239,6 +301,7 @@
     if (lv >= u.costs.length) return false;
     if (p.coins < u.costs[lv]) { if (!p.isAI) toast('코인이 부족해!'); return false; }
     p.coins -= u.costs[lv]; p.upg[id]++;
+    sfx('upgrade', p);
     if (!p.isAI) toast(`${u.name} Level ${p.upg[id]}!`);
     markPanel(p); markDice(p);
     return true;
@@ -249,12 +312,13 @@
     const item = p.inv.splice(idx, 1)[0];
     const pl = { id: game.nid++, item, owner: p.id, x: PLATE_SPAWN_X, target: null };
     game.plates.push(pl);
+    sfx('place', p);
     markPanel(p);
     return pl;
   }
   function assign(pl, c) {
     if (!c || c.mood !== 'wait') return false;
-    if (game.mode === 'tutorial' && !openNeeds(c).includes(pl.item)) {
+    if (game.mode === 'tutorial' && !c.order.includes(pl.item)) {
       toast(`앗, ${ITEMS[pl.item].name}은(는) 이 손님 주문이 아니야!`);
       return false;
     }
@@ -280,7 +344,7 @@
       g.spawnT -= dt;
       if (g.spawnT <= 0) {
         g.spawnT = spawnInterval() * rand(0.7, 1.3);
-        if (g.customers.filter((c) => c.mood === 'wait' || c.mood === 'eat').length < customerCap()) spawnCustomer();
+        spawnArrival();
       }
     }
     for (const c of [...g.customers]) {
@@ -303,9 +367,13 @@
     }
     for (const pl of [...g.plates]) {
       const step = beltSpeed(playerById(pl.owner)) * dt;
+      if (pl.target == null && playerById(pl.owner).upg.auto) {
+        const c = g.customers.find((x) => openNeeds(x).includes(pl.item) && (((SEATS[x.seat].x - pl.x) % 1) + 1) % 1 <= step);
+        if (c) { pl.x = SEATS[c.seat].x; deliver(pl, c); continue; }
+      }
       if (pl.target != null) {
         const c = customerById(pl.target);
-        if (!c || c.mood !== 'wait') pl.target = null;
+        if (!c || c.mood !== 'wait') retarget(pl, null); // 손님이 떠나면 같은 음식을 기다리는 손님에게
         else {
           const sx = SEATS[c.seat].x;
           const d = (((sx - pl.x) % 1) + 1) % 1;
@@ -327,28 +395,45 @@
     }
   }
 
+  // 음식이 손님에게 도착: 사람이 아니라 '메뉴'로 판정해요
+  function takeItem(c, pl) {
+    const idx = c.order.findIndex((it, i) => it === pl.item && !c.delivered[i]);
+    if (idx < 0 || c.mood !== 'wait') return false;
+    c.delivered[idx] = true; c.by[idx] = pl.owner; c.lastBy = pl.owner;
+    game.plates = game.plates.filter((x) => x !== pl);
+    if (ui.selPlate === pl.id) ui.selPlate = null;
+    if (c.delivered.every(Boolean)) { c.mood = 'eat'; c.moodT = 1.8; }
+    for (const other of game.plates) if (other.target === c.id && !openNeeds(c).includes(other.item) && !stillWants(c, other.item)) retarget(other, c.id);
+    markSeat(c);
+    sfx('keep', playerById(pl.owner));
+    return true;
+  }
+
   function deliver(pl, c) {
     const g = game;
-    const idx = c.order.findIndex((it, i) => it === pl.item && !c.delivered[i]);
-    if (idx >= 0) {
-      c.delivered[idx] = true; c.by[idx] = pl.owner; c.lastBy = pl.owner;
-      g.plates = g.plates.filter((x) => x !== pl);
-      if (ui.selPlate === pl.id) ui.selPlate = null;
-      if (c.delivered.every(Boolean)) { c.mood = 'eat'; c.moodT = 1.8; }
+    // 1) 이 손님이 그 메뉴를 기다리고 있으면 정답
+    if (takeItem(c, pl)) return;
+    // 2) 같은 일행 중 누가 그 메뉴를 시켰으면 → 일행에게 전달 (정답)
+    const mate = groupMates(c).find((m) => stillWants(m, pl.item));
+    if (mate) {
+      takeItem(mate, pl);
+      if (!playerById(pl.owner).isAI) fxAtSeat(mate.seat, '일행이 받았어요!', 'bonus');
+      return;
+    }
+    // 3) 이미 받은 메뉴면 → 같은 메뉴를 시킨 다른 손님에게 계속 이동 (정답으로 쳐 줌)
+    if (c.order.includes(pl.item)) {
+      const next = retarget(pl, c.id);
       markSeat(c);
+      if (!playerById(pl.owner).isAI) fxAtSeat(c.seat, next ? '이미 받았어요! 다른 손님에게 →' : '이미 받았어요!', 'bad');
       return;
     }
-    if (c.order.includes(pl.item)) { // 이미 받은 음식 → 접시는 계속 돈다
-      pl.target = null; markSeat(c);
-      if (!playerById(pl.owner).isAI) fxAtSeat(c.seat, '이미 받았어요!', 'bad');
-      return;
-    }
-    // 잘못된 메뉴! 손님이 인상을 찌푸리고 나간다
+    // 4) 아무도 안 시킨 메뉴! 손님이 인상을 찌푸리고 나간다
     g.plates = g.plates.filter((x) => x !== pl);
     if (ui.selPlate === pl.id) ui.selPlate = null;
     c.mood = 'angry'; c.moodT = 1.8; c.wrongBy = pl.owner;
     markSeat(c);
     fxAtSeat(c.seat, '이거 안 시켰어요!', 'bad');
+    window.AUDIO && AUDIO.sfx('wrong');
     g.stats.wrong++;
     loseCustomer(c, 'wrong');
   }
@@ -356,7 +441,8 @@
   function loseCustomer(c, why) {
     const g = game;
     g.stats.lost++;
-    for (const pl of g.plates) if (pl.target === c.id) pl.target = null;
+    if (c.group && g.groups[c.group]) g.groups[c.group].failed = true;
+    for (const pl of g.plates) if (pl.target === c.id) retarget(pl, c.id);
     if (g.mode === 'play') {
       g.hearts--;
       ui.dirty.top = true;
@@ -379,7 +465,10 @@
       gains.set(p, (gains.get(p) || 0) + ITEMS[it].value + p.upg.tip);
     });
     const last = playerById(c.lastBy);
-    gains.set(last, (gains.get(last) || 0) + setBonus + speedTip);
+    let groupBonus = 0;
+    const grp = c.group && g.groups[c.group];
+    if (grp) { grp.paid++; if (grp.paid === grp.size && !grp.failed) groupBonus = 4 * grp.size; }
+    gains.set(last, (gains.get(last) || 0) + setBonus + speedTip + groupBonus);
     let total = 0;
     for (const [p, amt] of gains) {
       p.coins += amt; p.earned += amt; total += amt;
@@ -390,6 +479,8 @@
     g.dayScore += total; g.totalScore += total; g.stats.served++;
     fxAtSeat(c.seat, `+${total}코인`, 'gain');
     if (setBonus) fxAtSeat(c.seat, `세트 보너스 +${setBonus}`, 'bonus', 0.35);
+    if (groupBonus) fxAtSeat(c.seat, `일행 보너스 +${groupBonus}`, 'bonus', 0.7);
+    window.AUDIO && AUDIO.sfx(setBonus || groupBonus ? 'bonus' : 'coin');
     ui.dirty.top = true;
   }
 
@@ -439,10 +530,10 @@
     // 4) 상점에서 사기 / 업그레이드
     if (L.buy) {
       const want = Object.entries(need).filter(([, n]) => n > 0).map(([it]) => it).sort((a, b) => ITEMS[b].value - ITEMS[a].value)[0];
-      if (want && p.coins >= ITEMS[want].price + 6 && buy(p, want)) return;
+      if (want && p.coins >= priceOf(p, want) + 6 && buy(p, want)) return;
     }
     if (Math.random() < L.upgrade) {
-      for (const id of ['belt', 'dice', 'count', 'tip', 'inv']) {
+      for (const id of ['belt', 'dice', 'count', 'tip', 'tea', 'inv']) {
         const u = UPGRADES.find((x) => x.id === id);
         const lv = p.upg[id];
         if (lv < u.costs.length && p.coins >= u.costs[lv] + 8) { upgrade(p, id); return; }
@@ -607,7 +698,7 @@
         <header class="topbar">
           <span class="mode-label" id="modeLabel"></span>
           <div class="mid" id="tbMid"></div>
-          <div class="right"><span class="hearts" id="hearts"></span><button class="btn small" data-act="pause">⏸ 멈춤</button></div>
+          <div class="right"><span class="hearts" id="hearts"></span><button class="btn small" data-act="sound" title="배경음악 켜기/끄기">${soundIcon()}</button><button class="btn small" data-act="pause">⏸ 멈춤</button></div>
         </header>
         <div class="upper">
           <section class="panel" id="leftPanel"></section>
@@ -653,15 +744,16 @@
     const sel = ui.selInv != null ? p.inv[ui.selInv] : null;
     const selPl = ui.selPlate != null ? plateById(ui.selPlate) : null;
     let selInfo = '인벤토리 음식을 고르고 → 빨간 구역 클릭 → 손님 클릭!';
-    if (sel) selInfo = `선택: <b>${ITEMS[sel].name}</b> → 빨간 구역이나 손님을 클릭! <button class="btn small" data-act="invtoss">버리기 +1</button>`;
+    if (sel) selInfo = `선택: <b>${ITEMS[sel].name}</b> → 빨간 구역이나 손님을 클릭! <button class="btn small" data-act="invtoss">버리기 +${tossValue(p)}</button>`;
     else if (selPl) selInfo = `접시 선택: <b>${ITEMS[selPl.item].name}</b> → 주문한 손님을 클릭!`;
 
     let shop;
     if (ui.shopTab === 'shop') {
       shop = `<div class="shop">${CAT_ORDER.flatMap((c) => CATS[c].faces.filter((f, i, a) => a.indexOf(f) === i)).map((id) => {
         const it = ITEMS[id];
-        return `<button class="shopitem" data-act="buy" data-item="${id}" ${p.coins < it.price || p.inv.length >= cap ? 'disabled' : ''} title="${it.name}">
-          ${ART.item(id, 30)}<span class="nm">${it.name}</span><span class="pr">🪙${it.price}</span></button>`;
+        const pr = priceOf(p, id);
+        return `<button class="shopitem" data-act="buy" data-item="${id}" ${p.coins < pr || p.inv.length >= cap ? 'disabled' : ''} title="${it.name}">
+          ${ART.item(id, 30)}<span class="nm">${it.name}</span><span class="pr">🪙${pr}</span></button>`;
       }).join('')}</div>`;
     } else {
       shop = `<div class="upgs">${UPGRADES.map((u) => {
@@ -696,7 +788,7 @@
       let under = '<div class="dstate"></div>';
       if (r && !rolling) {
         if (r.state === 'pending') under = `<div class="dbtns"><button class="keep" data-act="keep" data-i="${i}">보관</button><button class="toss" data-act="toss" data-i="${i}">버리기</button></div>`;
-        else under = `<div class="dstate">${r.state === 'kept' ? '보관함 ✔' : '+1코인'}</div>`;
+        else under = `<div class="dstate">${r.state === 'kept' ? '보관함 ✔' : `+${tossValue(p)}코인`}</div>`;
       }
       tray += `<div class="diecol"><div class="die ${rolling ? 'rolling' : ''} ${r && !rolling ? r.state : ''}">${face}</div>${under}</div>`;
     }
@@ -742,8 +834,9 @@
     let mood = c.mood === 'wait' ? (c.worried ? 'worried' : 'wait') : c.mood;
     const anim = c.fresh ? 'arrive' : (c.mood === 'angry' || c.mood === 'timeout') ? c.mood : c.mood === 'eat' ? 'eat' : '';
     c.fresh = false;
-    el.className = `seat has ${ui.selInv != null || ui.selPlate != null ? 'armed' : ''}`;
-    el.innerHTML = `<div class="bubble">${bubble}</div><div class="cust ${anim}">${ART.customer(mood, c.shirt, c.hair, c.hairColor)}</div>
+    el.className = `seat has ${ui.selInv != null || ui.selPlate != null ? 'armed' : ''} ${c.group ? 'grp' : ''}`;
+    const tag = c.group ? `<span class="gtag" style="background:${c.shirt}" title="일행 ${c.gsize}명 — 일행끼리는 음식을 나눠 받아요">👥${c.gsize}</span>` : '';
+    el.innerHTML = `<div class="bubble">${tag}${bubble}</div><div class="cust ${anim}">${ART.customer(mood, c.shirt, c.hair, c.hairColor)}</div>
       <div class="gauge ${c.mood === 'wait' ? '' : 'empty'}"><i></i></div><div class="cushion"></div>`;
     ui.seatRefs[i] = { gauge: el.querySelector('.gauge i') };
   }
@@ -963,6 +1056,7 @@
     const chars = ['egg', 'shrimp', 'salmon'].map((id) => ART.item(id, 104, true)).join('');
     app.innerHTML = `
       <div class="menu">
+        <button class="btn small sound-fab" data-act="sound" title="배경음악 켜기/끄기">${soundIcon()}</button>
         <h1 class="logo">스시!</h1>
         <p class="logo-sub">회전초밥 주사위 게임</p>
         <div class="menu-belt"><div class="chars">${chars}</div><div class="belt-body"></div></div>
@@ -1017,6 +1111,8 @@
     try {
       const g = JSON.parse(storage.get(SAVE_KEY));
       if (!g || !g.players) throw new Error('bad');
+      for (const p of g.players) for (const u of UPGRADES) if (p.upg[u.id] == null) p.upg[u.id] = 0;
+      if (!g.groups) g.groups = {};
       game = g;
       game.over = false;
       buildGame();
@@ -1069,7 +1165,7 @@
     }
     if (ui.selInv != null) {
       const item = p.inv[ui.selInv];
-      if (game.mode === 'tutorial' && !openNeeds(c).includes(item)) { toast(`앗, ${ITEMS[item].name}은(는) 이 손님 주문이 아니야!`); return; }
+      if (game.mode === 'tutorial' && !c.order.includes(item)) { toast(`앗, ${ITEMS[item].name}은(는) 이 손님 주문이 아니야!`); return; }
       const pl = placePlate(p, ui.selInv);
       ui.selInv = null;
       if (pl) assign(pl, c);
@@ -1081,6 +1177,12 @@
 
   function act(a, d) {
     switch (a) {
+      case 'sound': {
+        if (!window.AUDIO) return;
+        AUDIO.toggle();
+        document.querySelectorAll('[data-act="sound"]').forEach((b) => { b.textContent = soundIcon(); });
+        return;
+      }
       // 메뉴
       case 'menuplay': ui.setup = { kind: 'play', n: 1 }; renderSetup(); return;
       case 'menuversus': ui.setup = { kind: 'versus', tab: 'ai', diff: 'normal', a: 1, b: 1 }; renderSetup(); return;
@@ -1125,7 +1227,7 @@
       case 'tossall': p.results.forEach((r, i) => { if (r.state === 'pending') toss(p, i); }); return;
       case 'inv': selectInv(+d.i); return;
       case 'invtoss':
-        if (ui.selInv != null && p.inv[ui.selInv]) { p.inv.splice(ui.selInv, 1); p.coins += 1; ui.selInv = null; markPanel(p); }
+        if (ui.selInv != null && p.inv[ui.selInv]) { p.inv.splice(ui.selInv, 1); p.coins += tossValue(p); ui.selInv = null; sfx('toss', p); markPanel(p); }
         return;
       case 'shoptab': ui.shopTab = d.t; ui.dirty.panel = true; return;
       case 'buy': buy(p, d.item); return;
@@ -1150,14 +1252,17 @@
       case 'seat': clickSeat(+d.s); return;
     }
   }
+  function soundIcon() { return window.AUDIO && AUDIO.enabled ? '🔊 음악' : '🔇 음악'; }
   function isFrozen() { return !!(ui.paused || ui.dialog || ui.modal || (game && game.over)); }
 
+  document.addEventListener('pointerdown', () => window.AUDIO && AUDIO.unlock());
   document.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled) return;
     act(el.dataset.act, el.dataset);
   });
   document.addEventListener('keydown', (e) => {
+    window.AUDIO && AUDIO.unlock();
     if (ui.dialog && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); dialogNext(); return; }
     if (ui.screen !== 'game' || !game) return;
     if (e.key === 'Escape') {
